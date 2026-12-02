@@ -1751,8 +1751,10 @@ class CameraStreamPipeline:
         else:
             display_frame = annotated
 
-        # Publish AI-annotated frames directly to MediaMTX for 100% frame-locked WebRTC streaming
-        self._push_annotated_to_mediamtx(display_frame)
+        # HUD ON now uses synchronous frame-locked MJPEG (/api/stream/feed), so avoid
+        # running heavy H.264 ffmpeg encoders unless explicitly opted in.
+        if os.environ.get('ENABLE_MEDIAMTX_HUD_PUSH', '0') == '1':
+            self._push_annotated_to_mediamtx(display_frame)
 
         now_pub = time.monotonic()
         need_jpeg = (now_pub - getattr(self, '_last_mjpeg_ts', 0.0)) < 5.0

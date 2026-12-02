@@ -47,7 +47,7 @@ export default function WebRTCPlayer({
     const host = window.location.hostname || 'localhost';
     const isServer = ['31017', '31030', '31021'].includes(window.location.port) || host === '124.123.89.162';
     const targetPort = cameraObj?.webrtc_port || (isServer ? 32089 : 8889);
-    const whepUrl = `http://${host}:${targetPort}/${targetPath}/whep`;
+    const whepUrl = `http://${host}:${targetPort}/${rawPath}/whep`;
 
     let active = true;
 
@@ -82,6 +82,9 @@ export default function WebRTCPlayer({
       if (readerRef.current) {
         try { readerRef.current.close(); } catch (_) {}
         readerRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
       }
     };
   }, [streamPath, cameraObj?.id, cameraObj?.webrtc_path, baseCamId, hudEnabled]);
