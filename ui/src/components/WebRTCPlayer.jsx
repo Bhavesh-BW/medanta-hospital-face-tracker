@@ -6,7 +6,7 @@ export default function WebRTCPlayer({
   streamPath,
   cameraObj,
   cameraId,
-  hudEnabled = true,
+  hudEnabled = false,
   onClick,
   title = '',
   style = {}
