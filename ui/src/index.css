@@ -176,3 +176,46 @@ button {
   to { transform: rotate(360deg); }
 }
 
+
+.photo-preview {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 16px 48px rgb(15 23 42 / 30%);
+}
+
+.photo-preview::backdrop {
+  background: rgb(15 23 42 / 56%);
+}
+
+.photo-preview-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.photo-preview .photo-preview-close {
+  align-self: flex-end;
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #0f172a;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.photo-preview-image {
+  display: block;
+  width: min(320px, calc(100vw - 58px));
+  height: min(360px, calc(100dvh - 100px));
+  object-fit: contain;
+}

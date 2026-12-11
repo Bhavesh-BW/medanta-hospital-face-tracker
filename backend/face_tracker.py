@@ -29,6 +29,7 @@ import ssl
 import socket
 import hashlib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -171,6 +172,8 @@ def remove_camera_from_mediamtx(cam_id: str):
     return False
 
 # ── IST Timezone Configuration (+05:30) ─────────────────────────────────────
+JOURNEY_MATCH_THRESHOLD = 0.80
+
 IST = timezone(timedelta(hours=5, minutes=30), name='IST')
 
 def get_ist_now():
@@ -180,6 +183,19 @@ def get_ist_now():
 def get_ist_iso():
     """Returns ISO 8601 string in IST: YYYY-MM-DDTHH:MM:SS.ffffff"""
     return datetime.now(IST).strftime('%Y-%m-%dT%H:%M:%S.%f')
+
+def confirmed_dwell_minutes(first_seen, exit_at):
+    if not first_seen or not exit_at:
+        return None
+    try:
+        entry = datetime.fromisoformat(first_seen)
+        departure = datetime.fromisoformat(exit_at)
+        if entry.date() == departure.date() and departure >= entry:
+            return int((departure - entry).total_seconds() // 60)
+    except (TypeError, ValueError):
+        pass
+    return None
+
 
 def get_ist_str(fmt="%I:%M:%S %p IST"):
     """Returns formatted string in IST."""
@@ -388,7 +404,10 @@ def init_db():
         ('crops_json', 'TEXT'),
         ('gender_locked', 'INTEGER DEFAULT 0'),
         ('previous_camera', 'TEXT'),
-        ('previous_camera_name', 'TEXT')
+        ('previous_camera_name', 'TEXT'),
+        ('entry_camera', 'TEXT'),
+        ('exit_at', 'TEXT'),
+        ('exit_similarity', 'REAL')
     ]:
         try:
             cur.execute(f'ALTER TABLE unique_visitors ADD COLUMN {col[0]} {col[1]}')
@@ -1066,6 +1085,12 @@ class CameraStreamPipeline:
             # Assess frontality & sharpness for crop saving / enrollment (used downstream)
             is_sharp, quality_score = self.engine._is_sharp_face_crop(face_crop, face, det_score)
 
+            journey_quality = (
+                should_detect and is_sharp and min(w, h) >= 48
+                and det_score >= 0.76 and self.engine.is_valid_face_crop(face_crop)
+                and self.engine.is_near_frontal(face)
+            )
+
             # Expanded Upper Body / Torso crop for realistic outfit/person identification on visitor card
             pad_x = int(w * 0.90)
             pad_top = int(h * 0.30)
@@ -1133,17 +1158,11 @@ class CameraStreamPipeline:
                 if tid_vis_id and tid_vis_id in self.engine.unique_cache_by_id:
                     matched_visitor = self.engine.unique_cache_by_id[tid_vis_id]
 
-            # Check recently closed tracks (within last 2.5 seconds)
-            if matched_visitor is None and best_track_id is None and getattr(self, 'recently_closed_tracks', None):
-                for trk in self.recently_closed_tracks:
-                    if (now_epoch - trk.get('last_seen_epoch', 0)) <= 2.5:
-                        tcx = trk['bbox'][0] + trk['bbox'][2] / 2.0
-                        tcy = trk['bbox'][1] + trk['bbox'][3] / 2.0
-                        if math.hypot(cx - tcx, cy - tcy) < 140.0:
-                            tid_vis = trk.get('visitor_id')
-                            if tid_vis and tid_vis in self.engine.unique_cache_by_id:
-                                matched_visitor = self.engine.unique_cache_by_id[tid_vis]
-                                break
+            if matched_visitor is not None and (
+                str(matched_visitor.get('first_seen') or '')[:10] != now_iso[:10]
+                or (matched_visitor.get('exit_at') and not is_exit_camera)
+            ):
+                matched_visitor = None
 
             # Track-First, Infer-On-Demand Gate:
             # Check if this face needs full AI embedding & recognition
@@ -1151,7 +1170,7 @@ class CameraStreamPipeline:
             if matched_visitor is None:
                 # Untracked face or new arrival: MUST extract embedding to identify or enroll
                 need_embedding = True
-            elif not is_exit_camera and is_sharp and quality_score > (matched_visitor.get('best_quality', 0.0) + 4.0) and det_score >= 0.76:
+            elif not is_exit_camera and journey_quality and quality_score > (matched_visitor.get('best_quality', 0.0) + 4.0) and det_score >= 0.76:
                 # Tracked visitor, but face is significantly sharper (+4 quality): periodic quality upgrade
                 trk_obj = self.active_tracks.get(best_track_id, {})
                 if (now_epoch - trk_obj.get('last_embedding_epoch', 0)) >= 2.0:
@@ -1167,9 +1186,9 @@ class CameraStreamPipeline:
             else:
                 # Fast Path: reuse established identity from active spatial track (O(1))
                 emb = None
-                instant_gender = matched_visitor.get('gender')
-                gender_conf = 0.90
-                age = matched_visitor.get('age', 28)
+                instant_gender = matched_visitor.get('gender') if matched_visitor else None
+                gender_conf = 0.90 if matched_visitor else 0.0
+                age = matched_visitor.get('age', 28) if matched_visitor else 28
                 matched_blacklist = None
                 max_bl_sim = 0.0
 
@@ -1192,34 +1211,22 @@ class CameraStreamPipeline:
             if not bl_confirmed:
                 matched_blacklist = None
 
-            # Priority B: Watchlist alias binding (O(1))
-            if matched_visitor is None and matched_blacklist is not None:
-                alias = matched_blacklist.get('alias')
-                if alias and alias in self.engine.unique_cache_by_id:
-                    matched_visitor = self.engine.unique_cache_by_id[alias]
-
-            is_exit_camera = (getattr(self, 'role', 'entry') == 'exit')
-
-            # Priority C: Vector Matrix Search (<0.3ms across thousands of faces)
-            if matched_visitor is None and emb is not None:
-                max_active_sec = getattr(self.engine, 'max_active_seconds', 14400.0)
-                matched_visitor, max_vis_sim = self.engine.search_gallery(
-                    emb,
-                    query_gender=instant_gender, gender_conf=gender_conf,
-                    is_exit=is_exit_camera,
-                    max_active_seconds=max_active_sec
+            expected_embedding_size = 512 if self.engine.arcface_sess is not None else 128
+            usable_embedding = emb is not None and emb.size == expected_embedding_size and np.all(np.isfinite(emb)) and np.any(emb)
+            if matched_visitor is None and journey_quality and usable_embedding:
+                matched_visitor, match_similarity = self.engine.search_gallery(
+                    emb, self.camera_id, is_exit_camera, now_iso
                 )
-                # Secondary verification: confirm match against stored embeddings of this visitor
-                if matched_visitor is not None:
-                    vis_embs = matched_visitor.get('embeddings', [matched_visitor.get('embedding')])
-                    vis_embs = [ve for ve in vis_embs if ve is not None]
-                    if vis_embs:
-                        all_sims = [cosine_sim(emb, ve) for ve in vis_embs]
-                        max_indiv_sim = max(all_sims)
-                        min_match_indiv = 0.58 if getattr(self.engine, 'arcface_sess', None) is not None else 0.48
-                        if max_indiv_sim < min_match_indiv:
-                            matched_visitor = None
-                            max_vis_sim = 0.0
+                if is_exit_camera and matched_visitor is not None:
+                    if not self.engine.confirm_exit(
+                        matched_visitor, self.camera_id, now_iso, match_similarity, get_photo_b64()
+                    ):
+                        matched_visitor = None
+                    else:
+                        is_transit = True
+                        prev_cam_name = CAMERA_SOURCES.get(
+                            matched_visitor['entry_camera'], {}
+                        ).get('name', matched_visitor['entry_camera'])
 
             # Registration or Update
             if matched_visitor is None:
@@ -1239,16 +1246,28 @@ class CameraStreamPipeline:
                 else:
                     # ENTRY / CHECKPOINT CAMERA: Normal New Visitor Registration
                     track_obj = self.active_tracks.get(best_track_id) if best_track_id is not None else None
-                    track_len = len(track_obj.get('history', [])) if track_obj is not None else 1
 
-                    # Enrollment eligibility:
-                    # Isolated crop must confirm as a valid frontal face, with sharp features and good confidence.
-                    can_enroll = (
-                        is_sharp 
-                        and quality_score >= 18.0 
-                        and det_score >= 0.64
-                        and self.engine.is_valid_face_crop(face_crop)
-                    )
+                    # Hold a short burst of fresh detections and enroll its best usable frame.
+                    can_enroll = False
+                    if track_obj is not None and journey_quality and usable_embedding:
+                        sample = track_obj.get('enrollment_sample')
+                        if sample and (sample['timestamp'][:10] != now_iso[:10]
+                                       or now_epoch - sample['started'] > 2.0):
+                            sample = None
+                        if sample is None or quality_score > sample['quality']:
+                            sample = {
+                                'started': sample['started'] if sample else now_epoch,
+                                'quality': quality_score,
+                                'embedding': emb,
+                                'face': get_face_b64(),
+                                'photo': get_photo_b64(),
+                                'timestamp': now_iso,
+                                'confidence': det_score,
+                            }
+                            track_obj['enrollment_sample'] = sample
+                        can_enroll = bool(sample['face']) and now_epoch - sample['started'] >= 0.35
+                        if can_enroll:
+                            emb = sample['embedding']
 
                     corridor_dup = False
                     if can_enroll and hasattr(self.engine, 'recent_auto_enrolled_locs'):
@@ -1272,18 +1291,15 @@ class CameraStreamPipeline:
                         gender = instant_gender or 'male'
                         age = age or 28
                     else:
-                        if matched_blacklist is not None and matched_blacklist.get('alias'):
-                            visitor_id = matched_blacklist['alias']
-                        else:
-                            visitor_id = f"VIS-{uuid.uuid4().hex[:8].upper()}"
+                        visitor_id = f"VIS-{uuid.uuid4().hex[:8].upper()}"
 
                         init_gender = instant_gender or 'male'
                         init_conf = gender_conf if instant_gender else 0.70
                         self.engine.gender_votes[visitor_id] = collections.deque([(init_gender, init_conf)], maxlen=30)
                         gender = init_gender
                         gender_locked_flag = False
-                        reg_face_b64 = get_face_b64()
-                        reg_photo_b64 = get_photo_b64()
+                        reg_face_b64 = sample['face']
+                        reg_photo_b64 = sample['photo']
                         crops_list = [reg_face_b64] if reg_face_b64 else ([reg_photo_b64] if reg_photo_b64 else [])
 
                         matched_visitor = {
@@ -1293,7 +1309,8 @@ class CameraStreamPipeline:
                             'age': age or 28,
                             'embedding': emb,
                             'embeddings': [emb] if emb is not None else [],
-                            'first_seen': now_iso,
+                            'first_seen': sample['timestamp'],
+                            'entry_camera': self.camera_id,
                             'last_seen': now_iso,
                             'last_seen_epoch': now_epoch,
                             'last_db_sync_epoch': now_epoch,
@@ -1319,13 +1336,18 @@ class CameraStreamPipeline:
 
                         # Persist verified visitor to database immediately
                         self.engine.async_db_execute("""
-                            INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
-                        """, (visitor_id, gender, gender_conf, age, json.dumps(emb.tolist()) if emb is not None else '[]', reg_photo_b64, json.dumps(crops_list), now_iso, now_iso, self.camera_id, 1 if gender_locked_flag else 0))
+                            INSERT INTO unique_visitors (id, gender, gender_confidence, age, embedding_json, photo_b64, crops_json, first_seen, last_seen, last_camera, is_blacklisted, blacklist_reason, gender_locked, entry_camera)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                        """, (visitor_id, gender, gender_conf, age, json.dumps(emb.tolist()) if emb is not None else '[]', reg_photo_b64, json.dumps(crops_list), sample['timestamp'], now_iso, self.camera_id, 1 if gender_locked_flag else 0, self.camera_id))
                         self.engine.async_db_execute("""
                             INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
                             VALUES (?, ?, ?, ?, ?, ?, 0)
-                        """, (visitor_id, self.camera_id, now_iso, gender, det_score, reg_photo_b64))
+                        """, (visitor_id, self.camera_id, sample['timestamp'], gender, sample['confidence'], reg_photo_b64))
+                        track_obj.pop('enrollment_sample', None)
+            elif is_exit_camera:
+                visitor_id = matched_visitor['id']
+                gender = matched_visitor.get('gender', 'male')
+                age = matched_visitor.get('age') or 28
             else:
                 # Existing Visitor Matched
                 visitor_id = matched_visitor['id']
@@ -1391,12 +1413,12 @@ class CameraStreamPipeline:
                         self.engine.async_db_execute("""
                             UPDATE unique_visitors
                             SET previous_camera = ?, previous_camera_name = ?, last_camera = ?, last_seen = ?
-                            WHERE id = ?
+                            WHERE id = ? AND exit_at IS NULL
                         """, (last_cam, prev_cam_name, self.camera_id, now_iso, visitor_id))
                         self.engine.async_db_execute("""
                             INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, (visitor_id, self.camera_id, now_iso, matched_visitor['gender'], det_score, matched_visitor.get('photo_b64') or get_photo_b64(), 1 if matched_visitor.get('is_blacklisted') else 0))
+                        """, (visitor_id, self.camera_id, now_iso, matched_visitor['gender'], det_score, get_photo_b64(), 1 if matched_visitor.get('is_blacklisted') else 0))
                     else:
                         # Returning visit or historical passage (>4 hours or across days):
                         # Update current camera position, but do NOT chain as a single continuous multi-camera journey
@@ -1411,12 +1433,12 @@ class CameraStreamPipeline:
                         self.engine.async_db_execute("""
                             UPDATE unique_visitors
                             SET last_camera = ?, last_seen = ?
-                            WHERE id = ?
+                            WHERE id = ? AND exit_at IS NULL
                         """, (self.camera_id, now_iso, visitor_id))
                         self.engine.async_db_execute("""
                             INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, (visitor_id, self.camera_id, now_iso, matched_visitor['gender'], det_score, matched_visitor.get('photo_b64') or get_photo_b64(), 1 if matched_visitor.get('is_blacklisted') else 0))
+                        """, (visitor_id, self.camera_id, now_iso, matched_visitor['gender'], det_score, get_photo_b64(), 1 if matched_visitor.get('is_blacklisted') else 0))
                 else:
                     matched_visitor['last_camera'] = self.camera_id
 
@@ -1444,7 +1466,7 @@ class CameraStreamPipeline:
                     # Only write to DB when consensus differs AND visitor is definitely NOT manually locked
                     if consensus_gender != matched_visitor['gender'] and not matched_visitor.get('gender_locked'):
                         matched_visitor['gender'] = consensus_gender
-                        self.engine.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ?',
+                        self.engine.async_db_execute('UPDATE unique_visitors SET gender = ?, age = ?, last_seen = ? WHERE id = ? AND exit_at IS NULL',
                                                      (consensus_gender, age, now_iso, visitor_id))
 
                     # AUTO-LOCK: Only auto-lock if winning gender holds >= 80% of total score over 25+ votes
@@ -1457,7 +1479,7 @@ class CameraStreamPipeline:
                             self.engine.locked_genders.add(visitor_id)
                             matched_visitor['gender_locked'] = True
                             self.engine.async_db_execute(
-                                'UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ?',
+                                'UPDATE unique_visitors SET gender = ?, gender_locked = 1, last_seen = ? WHERE id = ? AND exit_at IS NULL',
                                 (consensus_gender, now_iso, visitor_id)
                             )
 
@@ -1477,7 +1499,7 @@ class CameraStreamPipeline:
 
                     # STRICT BIOMETRIC PURITY GATE:
                     # Any new crop or avatar upgrade MUST match the visitor's anchor embedding >= 0.65!
-                    biometric_pure = (emb is not None and anchor_emb is not None and cosine_sim(emb, anchor_emb) >= 0.65)
+                    biometric_pure = (usable_embedding and anchor_emb is not None and cosine_sim(emb, anchor_emb) >= 0.65)
 
                     if biometric_pure and is_sharp and quality_score > (existing_quality + 4.0) and det_score >= 0.76:
                         if self.engine.is_valid_face_crop(face_crop):
@@ -1485,13 +1507,17 @@ class CameraStreamPipeline:
                             up_face = get_face_b64()
                             matched_visitor['photo_b64'] = up_photo  # Upper body / torso photo
                             matched_visitor['best_quality'] = quality_score
+                            vis_embs[0] = emb
+                            matched_visitor['embedding'] = emb
+                            matched_visitor['embeddings'] = vis_embs
+                            self.engine.rebuild_gallery_index()
                             if up_face and up_face in crops:
                                 crops.remove(up_face)
                             if up_face:
                                 crops.insert(0, up_face)
                             matched_visitor['crops'] = crops[:8]
-                            self.engine.async_db_execute('UPDATE unique_visitors SET photo_b64 = ?, crops_json = ?, last_seen = ? WHERE id = ?',
-                                                         (up_photo, json.dumps(crops[:8]), now_iso, visitor_id))
+                            self.engine.async_db_execute('UPDATE unique_visitors SET photo_b64 = ?, crops_json = ?, last_seen = ?, embedding_json = ? WHERE id = ? AND exit_at IS NULL',
+                                                         (up_photo, json.dumps(crops[:8]), now_iso, json.dumps(emb.tolist()), visitor_id))
                     elif biometric_pure and len(crops) < 8 and quality_score >= 26.0 and det_score >= 0.72:
                         last_crop_epoch = matched_visitor.get('last_crop_epoch', 0)
                         crop_cooldown_ok = (now_epoch - last_crop_epoch) >= 20.0
@@ -1510,7 +1536,7 @@ class CameraStreamPipeline:
                                 matched_visitor['embeddings'].append(emb)
                                 self.engine.add_to_gallery(matched_visitor, emb)
                                 matched_visitor['last_crop_epoch'] = now_epoch
-                                self.engine.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ?',
+                                self.engine.async_db_execute('UPDATE unique_visitors SET crops_json = ?, last_seen = ? WHERE id = ? AND exit_at IS NULL',
                                                              (json.dumps(crops[:8]), now_iso, visitor_id))
 
                 matched_visitor['last_seen'] = now_iso
@@ -1524,15 +1550,15 @@ class CameraStreamPipeline:
                     self.engine.async_db_execute("""
                         UPDATE unique_visitors 
                         SET last_seen = ?, last_camera = ?, total_sightings = total_sightings + 1
-                        WHERE id = ?
+                        WHERE id = ? AND exit_at IS NULL
                     """, (now_iso, self.camera_id, visitor_id))
 
                 # Per-face same-camera arrival cooldown (60 seconds)
                 # Prevents fast duplicate records within milliseconds or repeatedly while waiting in view
                 last_sighting_epoch = matched_visitor.get('last_sighting_epoch', 0)
-                if (now_epoch - last_sighting_epoch) >= 60.0:
+                if journey_quality and (now_epoch - last_sighting_epoch) >= 60.0:
                     matched_visitor['last_sighting_epoch'] = now_epoch
-                    vis_sighting_photo = matched_visitor.get('photo_b64') or get_photo_b64()
+                    vis_sighting_photo = get_photo_b64()
                     self.engine.async_db_execute("""
                         INSERT INTO visitor_sightings (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -2055,6 +2081,7 @@ class FaceTrackerEngine:
                 pipe.switch_source(rec_file)
         else:
             DB_PATH = LIVE_DB_PATH
+            init_db()
             for cam_id, pipe in self.pipelines.items():
                 cam_info = CAMERA_SOURCES.get(cam_id, {})
                 rtsp_url = cam_info.get('rtsp', f'{RTSP_BASE}/{cam_id}')
@@ -2218,6 +2245,17 @@ class FaceTrackerEngine:
         if norm > 1e-6:
             feat /= norm
         return feat
+
+    @staticmethod
+    def is_near_frontal(face):
+        right_eye = np.asarray(face[4:6])
+        left_eye = np.asarray(face[6:8])
+        eye_axis = left_eye - right_eye
+        eye_distance = float(np.linalg.norm(eye_axis))
+        if eye_distance < 0.26 * face[2]:
+            return False
+        nose_offset = float(np.dot(np.asarray(face[8:10]) - right_eye, eye_axis))
+        return 0.32 <= nose_offset / (eye_distance ** 2) <= 0.68
 
     def _is_sharp_face_crop(self, face_crop: np.ndarray, face_coords: np.ndarray, det_score: float):
         if face_crop is None or face_crop.size == 0:
@@ -2507,10 +2545,12 @@ class FaceTrackerEngine:
         self.unique_cache = []
         self.unique_cache_by_id = {}
         self.locked_genders = set()
-        try:
-            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, gender_locked, is_blacklisted, blacklist_reason, last_camera, previous_camera FROM unique_visitors WHERE photo_b64 IS NOT NULL AND photo_b64 != ""')
-        except Exception:
-            cur.execute('SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json, 0, 0, NULL, "main", NULL FROM unique_visitors WHERE photo_b64 IS NOT NULL AND photo_b64 != ""')
+        cur.execute("""
+            SELECT id, gender, embedding_json, last_seen, photo_b64, crops_json,
+                   gender_locked, is_blacklisted, blacklist_reason, last_camera,
+                   previous_camera, first_seen, entry_camera, exit_at
+            FROM unique_visitors WHERE photo_b64 IS NOT NULL AND photo_b64 != ''
+        """)
         for r in cur.fetchall():
             vis_id = r[0]
             emb = np.array(json.loads(r[2]), dtype=np.float32) if r[2] else None
@@ -2532,14 +2572,14 @@ class FaceTrackerEngine:
             last_seen_epoch = 0.0
             if r[3]:
                 try:
-                    last_seen_epoch = datetime.fromisoformat(r[3]).timestamp()
+                    last_seen_epoch = datetime.fromisoformat(r[3]).replace(tzinfo=IST).timestamp()
                 except Exception:
                     last_seen_epoch = 0.0
 
             if emb is not None:
                 vis_embeddings = [emb]
-                if is_blk:
-                    for c_img in crops[:6]:
+                if is_blk or r[12]:
+                    for c_img in crops[:4]:
                         c_emb = self._extract_crop_embedding(c_img)
                         if c_emb is not None:
                             vis_embeddings.append(c_emb)
@@ -2556,7 +2596,11 @@ class FaceTrackerEngine:
                     'photo_b64': r[4],
                     'crops': crops,
                     'last_camera': r[9] if len(r) > 9 else 'main',
-                    'previous_camera': r[10] if len(r) > 10 else None
+                    'previous_camera': r[10],
+                    'first_seen': r[11],
+                    'entry_camera': r[12],
+                    'exit_at': r[13],
+                    'db_committed': True
                 }
                 self.unique_cache.append(vis_obj)
                 self.unique_cache_by_id[vis_id] = vis_obj
@@ -2749,77 +2793,84 @@ class FaceTrackerEngine:
                 self.watchlist_index = []
             print(f"[Watchlist] Rebuilt matrix index with {len(self.watchlist_index)} suspect profiles (Dim: {expected_dim}d).")
 
-    def search_gallery(self, emb: np.ndarray, threshold: float = None, recent_threshold: float = None, recent_seconds: float = 10800.0, query_gender: str = None, gender_conf: float = 0.0, is_exit: bool = False, max_active_seconds: float = 14400.0):
+    def search_gallery(self, emb, camera_id, is_exit, now_iso):
         with self.matrix_lock:
-            if self.gallery_matrix is None or len(self.gallery_index) == 0:
+            if self.gallery_matrix is None:
                 return None, 0.0
-            ef = np.asarray(emb, dtype=np.float32).flatten()
-            expected_dim = 512 if getattr(self, 'arcface_sess', None) is not None else 128
-            if ef.shape[0] != expected_dim:
+            query = np.asarray(emb, dtype=np.float32).flatten()
+            if query.shape[0] != self.gallery_matrix.shape[1]:
                 return None, 0.0
-            if threshold is None:
-                threshold = 0.63 if expected_dim == 512 else 0.52
-            if recent_threshold is None:
-                recent_threshold = 0.60 if expected_dim == 512 else 0.48
-
-            norm = np.linalg.norm(ef)
-            if norm < 1e-6:
+            norm = np.linalg.norm(query)
+            if not np.isfinite(norm) or norm < 1e-6:
                 return None, 0.0
-            query = ef / norm
-            sims = np.dot(self.gallery_matrix, query)
-            if len(sims) == 0:
-                return None, 0.0
-
-            now_epoch = time.time()
-            today_str = get_ist_str("%Y-%m-%d")
-            top_k_indices = np.argsort(sims)[::-1][:15]
-
-            # 1. Temporal Active Campus Corridor: If seen on campus within active window on today's date
-            window_limit = max_active_seconds if is_exit else recent_seconds
-            for idx in top_k_indices:
-                sim = float(sims[idx])
-                if sim < recent_threshold:
-                    break
-                vis = self.gallery_index[idx]
-
-                # Gender Consistency Guard:
-                cand_gender = vis.get('gender')
-                if query_gender and cand_gender and gender_conf >= 0.70:
-                    if cand_gender != query_gender and (vis.get('gender_locked') or vis.get('gender_confidence', 0) >= 0.75):
-                        continue
-
-                # Same-date check: Active campus stay must have started on today's calendar date
-                vis_first_seen = vis.get('first_seen', '')
-                if vis_first_seen and not vis_first_seen.startswith(today_str):
+            similarities = self.gallery_matrix @ (query / norm)
+            now = datetime.fromisoformat(now_iso)
+            candidates = ({}, {})
+            for index in np.flatnonzero(similarities >= JOURNEY_MATCH_THRESHOLD):
+                visitor = self.gallery_index[index]
+                first_seen = visitor.get('first_seen') or ''
+                if not visitor.get('entry_camera') or visitor.get('exit_at') or first_seen[:10] != now_iso[:10]:
                     continue
-
-                last_seen_epoch = vis.get('last_seen_epoch', 0)
-                elapsed = now_epoch - last_seen_epoch
-                # Physical transit buffer: requires at least 12 seconds between camera transitions
-                if is_exit and elapsed < 12.0:
+                age = (now - datetime.fromisoformat(first_seen)).total_seconds()
+                if age < 0 or (is_exit and age < 12):
                     continue
-
-                if elapsed <= window_limit:
-                    return vis, sim
-
-            # If this is an EXIT camera, DO NOT search historical visitors from past days!
-            # Exit camera strictly matches active on-campus visitors from today.
-            if is_exit:
-                return None, 0.0
-
-            # 2. General Historical Gallery Match: Requires strict threshold for returning visitors
-            for idx in top_k_indices:
-                sim = float(sims[idx])
-                if sim < threshold:
-                    break
-                vis = self.gallery_index[idx]
-                cand_gender = vis.get('gender')
-                if query_gender and cand_gender and gender_conf >= 0.70:
-                    if cand_gender != query_gender and (vis.get('gender_locked') or vis.get('gender_confidence', 0) >= 0.75):
-                        continue
-                return vis, sim
-
+                if is_exit and visitor['entry_camera'] == camera_id:
+                    continue
+                late = age >= self.max_active_seconds
+                if late and not is_exit:
+                    continue
+                group = candidates[int(late)]
+                score = float(similarities[index])
+                old_score = group.get(visitor['id'], (None, 0.0))[1]
+                if score > old_score:
+                    group[visitor['id']] = (visitor, score)
+            for group in candidates:
+                if group:
+                    ranked = sorted(group.values(), key=lambda result: result[1], reverse=True)
+                    if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.03:
+                        return None, 0.0
+                    return ranked[0]
             return None, 0.0
+
+    def confirm_exit(self, visitor, camera_id, timestamp, similarity, photo):
+        if not photo:
+            return False
+        try:
+            with closing(sqlite3.connect(DB_PATH, timeout=2.0)) as conn, conn:
+                updated = conn.execute("""
+                    UPDATE unique_visitors
+                    SET exit_at = ?, exit_similarity = ?, last_seen = ?, last_camera = ?,
+                        previous_camera = entry_camera, previous_camera_name = ?
+                    WHERE id = ? AND exit_at IS NULL AND entry_camera <> ?
+                        AND substr(first_seen, 1, 10) = substr(?, 1, 10)
+                """, (timestamp, similarity, timestamp, camera_id,
+                      CAMERA_SOURCES.get(visitor['entry_camera'], {}).get('name'),
+                      visitor['id'], camera_id, timestamp))
+                if not updated.rowcount:
+                    return False
+                conn.execute("""
+                    INSERT INTO visitor_sightings
+                        (visitor_id, camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (visitor['id'], camera_id, timestamp, visitor.get('gender'),
+                      None, photo, int(bool(visitor.get('is_blacklisted')))))
+            visitor['exit_at'] = timestamp
+            visitor['last_camera'] = camera_id
+            return True
+        except sqlite3.Error as error:
+            print(f"[EXIT SIGHTING] Could not confirm departure: {error}")
+            return False
+
+    def visit_status(self, first_seen, entry_camera, exit_at):
+        if exit_at:
+            return 'confirmed_exit'
+        if not first_seen or not entry_camera:
+            return None
+        now = get_ist_now().replace(tzinfo=None)
+        entry = datetime.fromisoformat(first_seen)
+        if now.date() != entry.date() or (now - entry).total_seconds() >= self.max_active_seconds:
+            return 'presumed_exit'
+        return 'open'
 
     def search_watchlist(self, emb: np.ndarray, threshold: float = None):
         with self.matrix_lock:
@@ -2998,12 +3049,15 @@ class FaceTrackerEngine:
         cur.execute('''
             SELECT camera_id, timestamp, gender, confidence, photo_b64, is_blacklisted 
             FROM visitor_sightings 
-            WHERE visitor_id = ? 
+            WHERE visitor_id = ? AND substr(timestamp, 1, 10) = (
+                SELECT substr(COALESCE(exit_at, last_seen), 1, 10)
+                FROM unique_visitors WHERE id = ?
+            )
             ORDER BY timestamp ASC
-        ''', (visitor_id,))
+        ''', (visitor_id, visitor_id))
         rows = cur.fetchall()
 
-        cur.execute('SELECT id, gender, age, first_seen, last_seen, last_camera, previous_camera, is_blacklisted, photo_b64 FROM unique_visitors WHERE id = ?', (visitor_id,))
+        cur.execute('SELECT id, gender, age, first_seen, last_seen, last_camera, previous_camera, is_blacklisted, photo_b64, entry_camera, exit_at, exit_similarity FROM unique_visitors WHERE id = ?', (visitor_id,))
         vis_row = cur.fetchone()
         conn.close()
 
@@ -3013,6 +3067,8 @@ class FaceTrackerEngine:
         checkpoints = []
         prev_time = None
         for r in rows:
+            if vis_row[10] and r[1] > vis_row[10]:
+                continue
             cam_info = CAMERA_SOURCES.get(r[0], {})
             ts_str = r[1]
             dwell_mins = 0
@@ -3032,45 +3088,19 @@ class FaceTrackerEngine:
                 'timestamp': ts_str,
                 'time_display': ts_str.replace('T', ' ').split('.')[0],
                 'dwell_mins_since_prev': dwell_mins,
-                'confidence': round(float(r[3] or 0.95) * 100, 1),
+                'confidence': round(float(r[3]) * 100, 1) if r[3] is not None else None,
+                'match_similarity': vis_row[11] if ts_str == vis_row[10] else None,
                 'photo_b64': r[4],
                 'is_blacklisted': bool(r[5])
             })
 
-        # If last_seen is more than 30s after the last sighting, include the latest passage checkpoint
-        last_seen_str = vis_row[4]
         last_cam_id = vis_row[5] or (checkpoints[-1]['camera_id'] if checkpoints else 'main')
         last_cam_info = CAMERA_SOURCES.get(last_cam_id, {})
-        if checkpoints and last_seen_str:
-            try:
-                last_dt = datetime.fromisoformat(last_seen_str)
-                prev_cp_dt = datetime.fromisoformat(checkpoints[-1]['timestamp'])
-                diff_sec = (last_dt - prev_cp_dt).total_seconds()
-                if diff_sec > 30:
-                    checkpoints.append({
-                        'camera_id': last_cam_id,
-                        'camera_name': last_cam_info.get('name', last_cam_id),
-                        'location': last_cam_info.get('location', 'Hospital Zone'),
-                        'role': last_cam_info.get('role', 'entry'),
-                        'timestamp': last_seen_str,
-                        'time_display': last_seen_str.replace('T', ' ').split('.')[0],
-                        'dwell_mins_since_prev': max(1, int(diff_sec / 60)),
-                        'confidence': 98.4,
-                        'photo_b64': vis_row[8],
-                        'is_blacklisted': bool(vis_row[7])
-                    })
-            except Exception:
-                pass
 
-        total_dwell_mins = 0
-        try:
-            f_dt = datetime.fromisoformat(vis_row[3])
-            l_dt = datetime.fromisoformat(vis_row[4])
-            total_dwell_mins = max(1, int((l_dt - f_dt).total_seconds() / 60))
-        except Exception:
-            total_dwell_mins = len(checkpoints) * 2
+        visit_start = vis_row[3] if vis_row[9] or not checkpoints else checkpoints[0]['timestamp']
+        total_dwell_mins = confirmed_dwell_minutes(vis_row[3], vis_row[10])
 
-        f_raw = vis_row[3]
+        f_raw = visit_start
         l_raw = vis_row[4]
         f_time_ist = f_raw.split('T')[1].split('.')[0] if (f_raw and 'T' in f_raw) else f_raw
         l_time_ist = l_raw.split('T')[1].split('.')[0] if (l_raw and 'T' in l_raw) else l_raw
@@ -3088,6 +3118,9 @@ class FaceTrackerEngine:
             'is_blacklisted': bool(vis_row[7]),
             'photo_b64': vis_row[8],
             'total_dwell_mins': total_dwell_mins,
+            'visit_status': self.visit_status(vis_row[3], vis_row[9], vis_row[10]),
+            'exit_at': vis_row[10],
+            'match_threshold': JOURNEY_MATCH_THRESHOLD,
             'checkpoints': checkpoints
         }
 
@@ -4200,12 +4233,12 @@ class FaceTrackerEngine:
                         CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
                         COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
                         COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.88) AS max_confidence,
-                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence
+                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                     FROM unique_visitors uv
                     WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' {time_where}
                 '''
                 if fmode in ('multi', 'multi_camera', 'multi_cam'):
-                    base_sql += " AND uv.previous_camera IS NOT NULL"
+                    base_sql += " AND uv.exit_at IS NOT NULL"
                 elif fmode in ('blacklisted', 'blacklist'):
                     base_sql += " AND uv.is_blacklisted = 1"
                 base_sql += " ORDER BY uv.last_seen DESC LIMIT ?"
@@ -4220,9 +4253,9 @@ class FaceTrackerEngine:
                         2 AS camera_count,
                         COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
                         COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.88) AS max_confidence,
-                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence
+                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                     FROM unique_visitors uv
-                    WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.previous_camera IS NOT NULL
+                    WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.exit_at IS NOT NULL
                     ORDER BY uv.last_seen DESC
                     LIMIT ?
                 ''', (limit,))
@@ -4236,7 +4269,7 @@ class FaceTrackerEngine:
                         CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
                         COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
                         COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.95) AS max_confidence,
-                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.90) AS avg_confidence
+                        COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.90) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                     FROM unique_visitors uv
                     WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.is_blacklisted = 1
                     ORDER BY uv.last_seen DESC
@@ -4253,7 +4286,7 @@ class FaceTrackerEngine:
                             CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
                             COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
                             COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.95) AS max_confidence,
-                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.90) AS avg_confidence
+                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.90) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                         FROM unique_visitors uv
                         WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.is_blacklisted = 1
                         ORDER BY uv.last_seen DESC
@@ -4267,9 +4300,9 @@ class FaceTrackerEngine:
                             2 AS camera_count,
                             uv.previous_camera || ',' || uv.last_camera AS cameras_seen_csv,
                             COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.88) AS max_confidence,
-                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence
+                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                         FROM unique_visitors uv
-                        WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.previous_camera IS NOT NULL
+                        WHERE uv.photo_b64 IS NOT NULL AND uv.photo_b64 != '' AND uv.exit_at IS NOT NULL
                         ORDER BY uv.last_seen DESC
                         LIMIT ?
                     ),
@@ -4287,7 +4320,7 @@ class FaceTrackerEngine:
                             CASE WHEN uv.previous_camera IS NOT NULL THEN 2 ELSE 1 END AS camera_count,
                             COALESCE(uv.previous_camera || ',' || uv.last_camera, uv.last_camera) AS cameras_seen_csv,
                             COALESCE((SELECT MAX(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.88) AS max_confidence,
-                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence
+                            COALESCE((SELECT AVG(vs.confidence) FROM visitor_sightings vs WHERE vs.visitor_id = uv.id), 0.85) AS avg_confidence, uv.entry_camera, uv.exit_at, uv.exit_similarity
                         FROM top_recent_uv uv
                         ORDER BY uv.last_seen DESC
                     ),
@@ -4351,26 +4384,27 @@ class FaceTrackerEngine:
                 if cn not in cam_names:
                     cam_names.append(cn)
 
-            dwell_mins = 0
-            try:
-                dt1 = datetime.fromisoformat(first_seen)
-                dt2 = datetime.fromisoformat(last_seen)
-                dwell_mins = max(1, int((dt2 - dt1).total_seconds() / 60))
-            except Exception:
-                dwell_mins = 1
-
-            if dwell_mins >= 60:
-                dwell_str = f"{dwell_mins // 60}h {dwell_mins % 60}m"
+            exit_at = r[19] if len(r) > 19 else None
+            entry_camera = r[18] if len(r) > 18 else None
+            dwell_mins = confirmed_dwell_minutes(first_seen, exit_at)
+            is_multi = bool(dwell_mins is not None and entry_camera and entry_camera != cam_id)
+            if fmode in ('multi', 'multi_camera', 'multi_cam') and not is_multi:
+                continue
+            dwell_str = None
+            if dwell_mins is not None:
+                dwell_str = (
+                    f"{dwell_mins // 60}h {dwell_mins % 60}m"
+                    if dwell_mins >= 60 else f"{dwell_mins}m"
+                )
+            if is_multi:
+                cams_list = [entry_camera, cam_id]
+                cam_names = [CAMERA_SOURCES.get(c, {}).get('name') or CAMERA_FALLBACKS.get(c, c) for c in cams_list]
+                route_str = ' ➔ '.join(cam_names)
             else:
-                dwell_str = f"{dwell_mins}m"
-
-            route_str = " ➔ ".join(cam_names) if len(cam_names) > 1 else cam_name
-            is_multi = cam_cnt > 1
-
-            if fmode in ('multi', 'multi_camera', 'multi_cam'):
-                dwell_limit_mins = int(getattr(self, 'dwell_window_hours', 4.0) * 60)
-                if dwell_mins > dwell_limit_mins:
-                    continue
+                cams_list = [cam_id]
+                cam_names = [cam_name]
+                route_str = cam_name
+            cam_cnt = len(cams_list)
 
             # Extract actual biometric verification / detection confidence from sightings
             raw_conf = r[16] if len(r) > 16 and r[16] is not None else None
@@ -4403,6 +4437,9 @@ class FaceTrackerEngine:
                 'total_sightings': r[8] or len(crops) or 1,
                 'camera_count': cam_cnt,
                 'is_multi_camera': is_multi,
+                'visit_status': self.visit_status(first_seen, entry_camera, exit_at),
+                'exit_at': exit_at,
+                'exit_similarity': r[20] if len(r) > 20 else None,
                 'cameras_seen': cams_list,
                 'camera_names': cam_names,
                 'dwell_mins': dwell_mins,

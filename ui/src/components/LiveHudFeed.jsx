@@ -11,7 +11,6 @@ export default function LiveHudFeed({
   onRemoveCamera,
   fps,
   isRtspConnected,
-  onOpenJourney,
   viewMode = 'grid',
   onViewModeChange,
   onDataRefresh,
@@ -141,30 +140,6 @@ export default function LiveHudFeed({
       console.error('Feed click error:', err);
     }
   };
-
-  // Recent transits banner
-  const [transits, setTransits] = useState([]);
-  const [latestTransit, setLatestTransit] = useState(null);
-
-  useEffect(() => {
-    const fetchTransits = async () => {
-      try {
-        const res = await fetch('/api/transits');
-        if (res.ok) {
-          const list = await res.json();
-          if (Array.isArray(list) && list.length > 0) {
-            setTransits(list);
-            setLatestTransit(list[0]);
-          }
-        }
-      } catch (e) {
-        // quiet fallback
-      }
-    };
-    fetchTransits();
-    const timer = setInterval(fetchTransits, 5000);
-    return () => clearInterval(timer);
-  }, []);
 
   // Add Camera Modal State
   const [showAddModal, setShowAddModal] = useState(false);
@@ -582,59 +557,6 @@ export default function LiveHudFeed({
           >
             ✕
           </button>
-        </div>
-      )}
-
-      {/* Cross-Camera Live Transit Ticker Banner */}
-      {latestTransit && (
-        <div
-          style={{
-            marginBottom: '14px',
-            padding: '10px 16px',
-            borderRadius: '10px',
-            backgroundColor: '#f0fdf4',
-            border: '1px solid #bbf7d0',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            flexWrap: 'wrap',
-            animation: 'fadeIn 0.2s ease-out'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '18px' }}>🔀</span>
-            <div style={{ fontSize: '12px', color: '#166534' }}>
-              <strong>CROSS-CAMERA TRANSIT LOGGED:</strong> Visitor{' '}
-              <strong style={{ fontFamily: 'monospace', color: '#0f172a' }}>{latestTransit.visitor_id}</strong>{' '}
-              ({latestTransit.gender?.toUpperCase() || 'PERSON'}, ~{latestTransit.age || 30}y) transitioned from{' '}
-              <strong>[{latestTransit.from_camera_name || latestTransit.from_camera}]</strong> ➔{' '}
-              <strong>[{latestTransit.to_camera_name || latestTransit.to_camera}]</strong>
-              {latestTransit.dwell_mins ? ` (Dwell: ${latestTransit.dwell_mins} mins)` : ''}
-            </div>
-          </div>
-
-          {onOpenJourney && (
-            <button
-              type="button"
-              onClick={() => onOpenJourney(latestTransit.visitor_id)}
-              style={{
-                padding: '4px 10px',
-                borderRadius: '6px',
-                backgroundColor: '#15803d',
-                color: '#ffffff',
-                border: 'none',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px'
-              }}
-            >
-              <span>📍</span> View Journey Audit Trail
-            </button>
-          )}
         </div>
       )}
 

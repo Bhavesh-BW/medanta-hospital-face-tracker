@@ -44,6 +44,7 @@ export default function App() {
   const kpiCacheRef = useRef({});
   const [trendData, setTrendData] = useState([]);
   const [visitors, setVisitors] = useState([]);
+  const [journeys, setJourneys] = useState([]);
   const [watchlist, setWatchlist] = useState([]);
   const [alerts, setAlerts] = useState([]);
   const [activeAlert, setActiveAlert] = useState(null);
@@ -58,14 +59,15 @@ export default function App() {
     try {
       const currentRange = trendRangeRef.current || 'today';
       const ts = Date.now();
-      const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, sourceRes] = await Promise.all([
+      const [kpiRes, camRes, trendRes, visRes, watchRes, alertRes, sourceRes, journeyRes] = await Promise.all([
         fetch(`/api/kpis?range=${encodeURIComponent(currentRange)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/cameras?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/traffic-trend?range=${encodeURIComponent(currentRange)}&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/visitors?limit=36&time_range=live&_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/watchlist?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch(`/api/alerts?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/feed-source?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
+        fetch(`/api/feed-source?_t=${ts}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch('/api/visitors/multi-camera?limit=36&start_time=today', { cache: 'no-store' }).then(r => r.json()).catch(() => null)
       ]);
 
       if (sourceRes?.mode) setFeedSource(sourceRes.mode);
@@ -86,6 +88,7 @@ export default function App() {
         setTrendData(trendRes);
       }
       if (visRes) setVisitors(visRes);
+      if (Array.isArray(journeyRes)) setJourneys(journeyRes);
       if (watchRes) setWatchlist(watchRes);
       if (alertRes) setAlerts(alertRes);
     } catch (e) {
@@ -231,6 +234,7 @@ export default function App() {
     const nextMode = feedSource === 'demo' ? 'live' : 'demo';
     try {
       setVisitors([]);
+      setJourneys([]);
       const res = await fetch('/api/feed-source', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -862,7 +866,6 @@ export default function App() {
             onRemoveCamera={handleRemoveCamera}
             fps={kpis?.fps}
             isRtspConnected={kpis?.is_rtsp_connected}
-            onOpenJourney={(id) => setSelectedJourneyId(id)}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
             onDataRefresh={fetchData}
@@ -891,7 +894,6 @@ export default function App() {
             onRemoveCamera={handleRemoveCamera}
             fps={kpis?.fps}
             isRtspConnected={kpis?.is_rtsp_connected}
-            onOpenJourney={(id) => setSelectedJourneyId(id)}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
             onDataRefresh={fetchData}
@@ -933,6 +935,7 @@ export default function App() {
       {/* Immutable Passage Audit Log Table */}
       <PassageLogTable
         visitors={visitors}
+        multiCameraVisitors={journeys}
         alerts={alerts}
         onOpenJourney={(id) => setSelectedJourneyId(id)}
         onDataRefresh={fetchData}

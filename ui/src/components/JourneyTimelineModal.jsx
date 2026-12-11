@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ZoomablePhoto } from './PhotoViewer';
 
 // Clean IST 24-hour time formatting (matches card display "20:30:52")
 const formatTimeIST = (ts) => {
@@ -232,7 +233,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onBla
                   }}
                 >
                   {journey.photo_b64 ? (
-                    <img src={journey.photo_b64} alt={journey.visitor_id} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    <ZoomablePhoto src={journey.photo_b64} alt={journey.visitor_id} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                   ) : (
                     <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '24px' }}>
                       👤
@@ -258,18 +259,20 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onBla
                     >
                       {journey.gender?.toUpperCase()} ~{journey.age}y
                     </span>
-                    <span
-                      style={{
-                        padding: '2px 8px',
-                        borderRadius: '9999px',
-                        fontSize: '11px',
-                        fontWeight: '700',
-                        backgroundColor: '#f0fdf4',
-                        color: '#15803d'
-                      }}
-                    >
-                      ⏱ {journey.total_dwell_mins || 1} mins on premises
-                    </span>
+                    {journey.total_dwell_mins != null && (
+                      <span
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: '9999px',
+                          fontSize: '11px',
+                          fontWeight: '700',
+                          backgroundColor: '#f0fdf4',
+                          color: '#15803d'
+                        }}
+                      >
+                        ⏱ {journey.total_dwell_mins} min confirmed dwell
+                      </span>
+                    )}
                   </div>
 
                   <div style={{ fontSize: '12px', color: '#64748b', marginTop: '6px', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
@@ -422,11 +425,15 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onBla
                             <span>🕒 Time (IST): <strong>{formatDateTimeIST(cp.timestamp || cp.time_display)}</strong></span>
                             {cp.dwell_mins_since_prev > 0 && (
                               <span style={{ color: '#059669', fontWeight: '700' }}>
-                                ⏱ +{cp.dwell_mins_since_prev} min transit duration
+                                ⏱ +{cp.dwell_mins_since_prev} min since previous sighting
                               </span>
                             )}
                           </div>
                         </div>
+
+                        {cp.match_similarity != null && (
+                          <span title="Cosine similarity">Match {cp.match_similarity.toFixed(2)}</span>
+                        )}
 
                         {/* Snapshot Crop */}
                         {cp.photo_b64 && (
@@ -441,7 +448,7 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onBla
                               flexShrink: 0
                             }}
                           >
-                            <img src={cp.photo_b64} alt="Crop" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            <ZoomablePhoto src={cp.photo_b64} alt={`${cp.camera_name} capture`} style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center' }} />
                           </div>
                         )}
                       </div>
@@ -466,7 +473,9 @@ export default function JourneyTimelineModal({ visitorId, isOpen, onClose, onBla
           }}
         >
           <div style={{ fontSize: '12px', color: '#64748b' }}>
-            Multi-Camera Re-ID Algorithm: <strong>512-d Cosine Metric (Threshold: 0.65)</strong>
+            {journey?.visit_status === 'confirmed_exit' && 'Confirmed exit'}
+            {journey?.visit_status === 'presumed_exit' && 'Presumed exited ? No confirmed exit sighting'}
+            {journey?.visit_status === 'open' && 'On premises'}
           </div>
 
           <div style={{ display: 'flex', gap: '10px' }}>

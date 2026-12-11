@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 
-export default function PassageLogTable({ visitors = [], alerts = [], onOpenJourney, onDataRefresh }) {
+export default function PassageLogTable({ visitors = [], multiCameraVisitors = [], alerts = [], onOpenJourney, onDataRefresh }) {
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'multi' | 'blacklisted' | 'photo_search'
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -53,17 +53,6 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
   const [activeCandidateId, setActiveCandidateId] = useState(null);
   const [candidateDetails, setCandidateDetails] = useState({});
   const fileInputRef = useRef(null);
-
-  // Identify all multi-camera visitors within configured active dwell window
-  const multiCameraVisitors = useMemo(() => {
-    const maxDwellMins = dwellHours * 60;
-    return (visitors || []).filter(v => {
-      const isMulti = v.is_multi_camera || (v.camera_count && v.camera_count > 1);
-      if (!isMulti) return false;
-      if (v.dwell_mins && v.dwell_mins > maxDwellMins) return false;
-      return true;
-    });
-  }, [visitors, dwellHours]);
 
   // Current active match for photo search
   const currentMatch = useMemo(() => {
@@ -492,7 +481,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                 cursor: 'pointer',
                 outline: 'none'
               }}
-              title="Active campus stay window for exit camera matching & transit dwell calculation. Configured live without redeployment."
+              title="Time after entry before an unconfirmed visit is presumed exited. Exit matching remains available until midnight IST."
             >
               <option value={1}>1 Hour</option>
               <option value={2}>2 Hours</option>
@@ -867,9 +856,9 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                   </div>
 
                   <div style={{ backgroundColor: '#f8fafc', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>Total Campus Dwell</div>
+                    <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>Confirmed Dwell</div>
                     <div style={{ fontSize: '13px', fontWeight: '800', color: currentMatch.is_blacklisted ? '#b91c1c' : '#059669', marginTop: '2px' }}>
-                      ⏱ {currentMatch.journey?.total_dwell_mins || 0} mins
+                      ⏱ {currentMatch.journey?.total_dwell_mins == null ? 'Unavailable' : `${currentMatch.journey.total_dwell_mins} min`}
                     </div>
                   </div>
                 </div>
@@ -972,7 +961,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                 {filterMode === 'multi' ? 'CAMERAS CONFIRMED' : 'STATUS'}
               </th>
               <th style={{ padding: '12px 14px', fontWeight: '800', textAlign: 'center' }}>ACTIONS</th>
-              <th style={{ padding: '12px 14px', fontWeight: '800', textAlign: 'right' }}>VERIFICATION RATE</th>
+              <th style={{ padding: '12px 14px', fontWeight: '800', textAlign: 'right' }}>{filterMode === 'multi' ? 'FACE SIMILARITY' : 'DETECTION CONFIDENCE'}</th>
             </tr>
           </thead>
           <tbody>
@@ -994,7 +983,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                       <div style={{ fontSize: '24px', marginBottom: '8px' }}>🚶</div>
                       <div style={{ fontWeight: '700', fontSize: '14px', color: '#475569' }}>No Multi-Camera Journeys Found</div>
                       <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
-                        Visitors who appear in 2 or more CCTV cameras will automatically be compiled here for journey audit.
+                        Confirmed entry-to-exit journeys for today appear here.
                       </div>
                     </div>
                   ) : filterMode === 'blacklisted' ? (
@@ -1277,8 +1266,8 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
               paginatedList.map((item, idx) => {
                 const camCount = item.camera_count || (item.cameras_seen ? item.cameras_seen.length : 2);
                 const camNames = item.camera_names || [item.camera_name || 'Main Porch Entry'];
-                const confScore = item.verification_rate != null ? Number(item.verification_rate) : (item.confidence ? Number(item.confidence) : 86.5);
-                const confColor = confScore >= 80 ? '#059669' : confScore >= 70 ? '#0284c7' : '#d97706';
+                const confScore = item.exit_similarity;
+                const confColor = confScore == null ? '#64748b' : '#059669';
 
                 return (
                   <tr
@@ -1458,7 +1447,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
 
                     {/* Verification Rate */}
                     <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: '800', color: confColor, fontFamily: 'var(--font-mono)', fontSize: '13px' }}>
-                      {confScore.toFixed(1)}%
+                      {confScore == null ? '—' : confScore.toFixed(2)}
                     </td>
                   </tr>
                 );
@@ -1655,7 +1644,7 @@ export default function PassageLogTable({ visitors = [], alerts = [], onOpenJour
                           color: '#047857',
                           fontWeight: '700'
                         }}>
-                          VERIFIED
+                          {item.visit_status === 'presumed_exit' ? 'PRESUMED EXITED' : item.visit_status === 'open' ? 'ON PREMISES' : 'VERIFIED'}
                         </span>
                       )}
                     </td>

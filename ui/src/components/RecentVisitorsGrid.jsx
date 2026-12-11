@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { ZoomablePhoto } from './PhotoViewer';
 
 const formatGridTime = (ts) => {
   if (!ts) return 'Just now';
@@ -1265,12 +1266,6 @@ export default function RecentVisitorsGrid({
                     {/* Primary Large Photo (Body/Outfit View by default, or Selected Facial Crop) */}
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
                       <div
-                        onClick={() => {
-                          if (hasCustomSelection) {
-                            setSelectedCropIndex(prev => ({ ...prev, [vis.id]: undefined }));
-                          }
-                        }}
-                        title={hasCustomSelection ? "Viewing facial crop — Click to return to Outfit view" : "Upper-body & Outfit view — Click any thumbnail on the right to inspect facial crop"}
                         style={{
                           width: '90px',
                           height: '110px',
@@ -1285,7 +1280,7 @@ export default function RecentVisitorsGrid({
                         }}
                       >
                         {activePhoto ? (
-                          <img
+                          <ZoomablePhoto
                             src={activePhoto}
                             alt={vis.id}
                             style={{
@@ -1311,6 +1306,7 @@ export default function RecentVisitorsGrid({
                           fontWeight: '700',
                           padding: '2px 4px',
                           textAlign: 'center',
+                          pointerEvents: 'none',
                           backdropFilter: 'blur(2px)'
                         }}>
                           {hasCustomSelection ? `Face #${safeIdx + 1}` : 'Outfit / Torso'}
@@ -1403,7 +1399,7 @@ export default function RecentVisitorsGrid({
                                 backgroundColor: '#f1f5f9'
                               }}
                             >
-                              <img
+                              <ZoomablePhoto
                                 src={cropImg}
                                 alt={`Angle ${cIdx + 1}`}
                                 style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '4px' }}
